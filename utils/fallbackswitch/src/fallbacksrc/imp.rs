@@ -2645,6 +2645,48 @@ impl FallbackSrc {
         }
     }
 
+    fn remove_pad_block(&self, block: Block) -> gst::Pad {
+        let pad = block.pad.clone();
+
+        // Removing the blocking probe replays sticky events on this pad. If a
+        // previous unblock left a time offset on the pad, GStreamer applies it
+        // to those sticky events too. During repeated flushing seeks/restarts,
+        // one replayed event can carry a non-TIME segment, which trips
+        // gst_segment_to_running_time()/stream_time() assertions inside
+        // gst_pad's offset handling. Clear the stale offset before every probe
+        // removal; callers that still need an offset can install a fresh one
+        // immediately afterwards.
+        pad.set_offset(0);
+        pad.remove_probe(block.probe_id);
+        pad.remove_probe(block.qos_probe_id);
+
+        pad
+    }
+
+    fn clear_source_pad_offsets(&self, state: &State, fallback_source: bool) {
+        for branch in state
+            .streams
+            .iter()
+            .filter_map(|s| s.output.as_ref())
+            .filter_map(|o| {
+                if fallback_source {
+                    o.fallback_branch.as_ref()
+                } else {
+                    o.main_branch.as_ref()
+                }
+            })
+        {
+            gst::debug!(
+                CAT,
+                imp = self,
+                "Clearing stale pad offset on pad {} (fallback: {})",
+                branch.queue_srcpad.name(),
+                fallback_source,
+            );
+            branch.queue_srcpad.set_offset(0);
+        }
+    }
+
     fn handle_pad_blocked(
         &self,
         pad: &gst::Pad,
@@ -2716,8 +2758,7 @@ impl FallbackSrc {
                     branch.source_srcpad.name(),
                     fallback_source,
                 );
-                block.pad.remove_probe(block.probe_id);
-                block.pad.remove_probe(block.qos_probe_id);
+                self.remove_pad_block(block);
             }
 
             gst::debug!(CAT, imp = self, "Live source, unblocking directly");
@@ -2890,11 +2931,10 @@ impl FallbackSrc {
                 let srcpad = branch.source_srcpad.clone();
                 let is_eos = srcpad.pad_flags().contains(gst::PadFlags::EOS);
 
+                let block_pad = self.remove_pad_block(block);
                 if !is_eos && let Some(offset) = offset {
-                    block.pad.set_offset(offset);
+                    block_pad.set_offset(offset);
                 }
-                block.pad.remove_probe(block.probe_id);
-                block.pad.remove_probe(block.qos_probe_id);
             }
         }
     }
@@ -3005,8 +3045,7 @@ impl FallbackSrc {
         source.remove_pad(&branch.ghostpad).unwrap();
 
         if let Some(block) = branch.source_srcpad_block.take() {
-            block.pad.remove_probe(block.probe_id);
-            block.pad.remove_probe(block.qos_probe_id);
+            self.remove_pad_block(block);
         }
     }
 
@@ -4082,11 +4121,14 @@ impl FallbackSrc {
 
         // Prevent state changes from changing the state in an uncoordinated way
         source.pending_restart = true;
+        let source_bin = source.bin.clone();
+
+        self.clear_source_pad_offsets(state, fallback_source);
 
         // Drop any EOS events from any source pads of the source that might happen because of the
         // error. We don't need to remove these pad probes because restarting the source will also
         // remove/add the pads again.
-        for pad in source.bin.src_pads() {
+        for pad in source_bin.src_pads() {
             pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_pad, info| {
                 let Some(ev) = info.event() else {
                     return gst::PadProbeReturn::Pass;
@@ -4101,7 +4143,7 @@ impl FallbackSrc {
             .unwrap();
         }
 
-        let source_weak = source.bin.downgrade();
+        let source_weak = source_bin.downgrade();
         self.obj().call_async(move |element| {
             let imp = element.imp();
 
@@ -4141,6 +4183,7 @@ impl FallbackSrc {
                 }
                 Some(state) => state,
             };
+            imp.clear_source_pad_offsets(state, fallback_source);
             for (source_srcpad, block) in state
                 .streams
                 .iter_mut()
@@ -4163,8 +4206,7 @@ impl FallbackSrc {
                     "Removing pad probe for pad {}",
                     source_srcpad.name()
                 );
-                block.pad.remove_probe(block.probe_id);
-                block.pad.remove_probe(block.qos_probe_id);
+                imp.remove_pad_block(block);
             }
             let switch_sinkpads = state
                 .streams

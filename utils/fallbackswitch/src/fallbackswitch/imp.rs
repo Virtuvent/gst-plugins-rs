@@ -256,6 +256,13 @@ impl SinkState {
     }
 
     fn clip_buffer(&self, mut buffer: gst::Buffer) -> Option<gst::Buffer> {
+        // During a FLUSH seek the pad's segment can temporarily be reset to
+        // UNDEFINED while buffers/tasks are still unwinding. Clipping with a
+        // non-TIME segment trips libgstreamer's segment format assertions.
+        if self.flushing || self.segment.format() != gst::Format::Time {
+            return Some(buffer);
+        }
+
         match &self.caps_info {
             CapsInfo::Audio(audio_info) => gst_audio::audio_buffer_clip(
                 buffer,
@@ -320,6 +327,18 @@ impl SinkState {
             None => return (last_ts, last_ts),
         };
         let end_ts = start_ts.saturating_add(duration);
+
+        // Guard against the transient UNDEFINED segment window during a FLUSH
+        // seek. Calling segment.clip() or segment.to_running_time() on a
+        // non-TIME-format segment trips the libgstreamer `segment->format ==
+        // format` assertion (returns a sentinel that accumulates corrupt state
+        // in callers). Buffers that chain through during this window get
+        // treated as "no new running time" — same sentinel as the no-PTS case
+        // above. Once the post-flush SEGMENT event restores TIME format, normal
+        // running-time tracking resumes on the next buffer.
+        if self.flushing || self.segment.format() != gst::Format::Time {
+            return (last_ts, last_ts);
+        }
 
         match self.segment.clip(start_ts, end_ts) {
             Some((start_ts, end_ts)) => (
@@ -660,6 +679,14 @@ impl FallbackSwitch {
         if settings.stop_on_eos && self.has_sink_pad_eos() {
             debug!(CAT, obj = pad, "return eos as stop-on-eos is enabled");
             return Err(gst::FlowError::Eos);
+        }
+
+        {
+            let pad_state = pad_imp.state.lock();
+            if pad_state.flushing {
+                debug!(CAT, imp = self, "Flushing");
+                return Err(gst::FlowError::Flushing);
+            }
         }
 
         let mut buffer = {
