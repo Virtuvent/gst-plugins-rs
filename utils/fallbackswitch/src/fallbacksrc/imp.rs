@@ -2512,7 +2512,14 @@ impl FallbackSrc {
                             .find(|s| s.gst_stream.stream_id().unwrap() == stream_id)
                             .and_then(|s| s.output.as_ref())
                     } {
-                        sinkpads.extend(output.switch.sink_pads().into_iter().filter(|p| p != pad));
+                        let main_sinkpad = output.main_branch.as_ref().map(|b| &b.switch_pad);
+                        sinkpads.extend(
+                            output
+                                .switch
+                                .sink_pads()
+                                .into_iter()
+                                .filter(|p| Some(p) != main_sinkpad),
+                        );
                     };
 
                     let all_main_branches_eos = state
@@ -2544,8 +2551,12 @@ impl FallbackSrc {
                     }
 
                     let event = ev.clone();
+                    let ended_pad = pad.clone();
                     element.call_async(move |_| {
                         for sinkpad in sinkpads {
+                            if !ended_pad.pad_flags().contains(gst::PadFlags::EOS) {
+                                return;
+                            }
                             sinkpad.send_event(event.clone());
                         }
                     });
