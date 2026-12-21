@@ -2512,7 +2512,14 @@ impl FallbackSrc {
                             .find(|s| s.gst_stream.stream_id().unwrap() == stream_id)
                             .and_then(|s| s.output.as_ref())
                     } {
-                        sinkpads.extend(output.switch.sink_pads().into_iter().filter(|p| p != pad));
+                        let main_sinkpad = output.main_branch.as_ref().map(|b| &b.switch_pad);
+                        sinkpads.extend(
+                            output
+                                .switch
+                                .sink_pads()
+                                .into_iter()
+                                .filter(|p| Some(p) != main_sinkpad),
+                        );
                     };
 
                     let all_main_branches_eos = state
@@ -2544,8 +2551,12 @@ impl FallbackSrc {
                     }
 
                     let event = ev.clone();
+                    let ended_pad = pad.clone();
                     element.call_async(move |_| {
                         for sinkpad in sinkpads {
+                            if !ended_pad.pad_flags().contains(gst::PadFlags::EOS) {
+                                return;
+                            }
                             sinkpad.send_event(event.clone());
                         }
                     });
@@ -2645,22 +2656,19 @@ impl FallbackSrc {
         }
     }
 
-    fn remove_pad_block(&self, block: Block) -> gst::Pad {
-        let pad = block.pad.clone();
+    fn remove_pad_block(&self, block: Block, offset: i64) {
+        let pad = block.pad;
 
         // Removing the blocking probe replays sticky events on this pad. If a
         // previous unblock left a time offset on the pad, GStreamer applies it
         // to those sticky events too. During repeated flushing seeks/restarts,
         // one replayed event can carry a non-TIME segment, which trips
         // gst_segment_to_running_time()/stream_time() assertions inside
-        // gst_pad's offset handling. Clear the stale offset before every probe
-        // removal; callers that still need an offset can install a fresh one
-        // immediately afterwards.
-        pad.set_offset(0);
+        // gst_pad's offset handling. Replace the stale offset before every probe
+        // removal.
+        pad.set_offset(offset);
         pad.remove_probe(block.probe_id);
         pad.remove_probe(block.qos_probe_id);
-
-        pad
     }
 
     fn clear_source_pad_offsets(&self, state: &State, fallback_source: bool) {
@@ -2758,7 +2766,7 @@ impl FallbackSrc {
                     branch.source_srcpad.name(),
                     fallback_source,
                 );
-                self.remove_pad_block(block);
+                self.remove_pad_block(block, 0);
             }
 
             gst::debug!(CAT, imp = self, "Live source, unblocking directly");
@@ -2931,10 +2939,7 @@ impl FallbackSrc {
                 let srcpad = branch.source_srcpad.clone();
                 let is_eos = srcpad.pad_flags().contains(gst::PadFlags::EOS);
 
-                let block_pad = self.remove_pad_block(block);
-                if !is_eos && let Some(offset) = offset {
-                    block_pad.set_offset(offset);
-                }
+                self.remove_pad_block(block, if is_eos { 0 } else { offset.unwrap_or(0) });
             }
         }
     }
@@ -3045,7 +3050,7 @@ impl FallbackSrc {
         source.remove_pad(&branch.ghostpad).unwrap();
 
         if let Some(block) = branch.source_srcpad_block.take() {
-            self.remove_pad_block(block);
+            self.remove_pad_block(block, 0);
         }
     }
 
@@ -4206,7 +4211,7 @@ impl FallbackSrc {
                     "Removing pad probe for pad {}",
                     source_srcpad.name()
                 );
-                imp.remove_pad_block(block);
+                imp.remove_pad_block(block, 0);
             }
             let switch_sinkpads = state
                 .streams
