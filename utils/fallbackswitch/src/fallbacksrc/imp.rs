@@ -2321,7 +2321,15 @@ impl FallbackSrc {
 
         source.is_image |= is_image;
 
-        let stream_id = pad.stream_id().unwrap();
+        let Some(stream_id) = pad.stream_id() else {
+            gst::warning!(
+                CAT,
+                imp = self,
+                "Ignoring pad {} without a stream id, its source is shutting down",
+                pad.name()
+            );
+            return Ok(());
+        };
         let (is_video, stream) = {
             let Some(stream) = state.streams.iter_mut().find(|s| {
                 if is_fallback {
@@ -3223,7 +3231,9 @@ impl FallbackSrc {
             }) {
                 let output = stream.output.as_mut().unwrap();
                 let branch = output.fallback_branch.as_ref().unwrap();
-                let gst_stream = branch.source_srcpad.stream().unwrap();
+                let Some(gst_stream) = branch.source_srcpad.stream() else {
+                    continue;
+                };
 
                 if gst_stream.stream_id() == stream.fallback_id {
                     correct.push(output.fallback_branch.as_mut().unwrap());
@@ -3248,9 +3258,9 @@ impl FallbackSrc {
 
             drop(state_guard);
 
-            for (switch, source, branch, probe, _) in branches_relink.iter_mut() {
+            for (switch, source, branch, probe, stream) in branches_relink.iter_mut() {
                 let srcpad = branch.source_srcpad.clone();
-                let stream_id = srcpad.stream_id().unwrap();
+                let stream_id = stream.stream_id().unwrap();
                 let cvar_pair = Arc::new((Mutex::new(false), Condvar::new()));
                 let cvar_pair_clone = cvar_pair.clone();
 
@@ -3305,7 +3315,7 @@ impl FallbackSrc {
                     imp = self,
                     "Setting up new fallback branch for pad {}, stream {}",
                     srcpad.name(),
-                    srcpad.stream_id().unwrap()
+                    stream.stream_id().unwrap()
                 );
                 // Workaround for stream-id disappearing from the srcpad if we wait for IDLE in the probe
                 let stream_start_event =
